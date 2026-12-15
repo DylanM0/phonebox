@@ -795,7 +795,7 @@ async function startListenPlayer(key, box, keep) {
   if (listenPlayer.ctl) return;
   const Audio = window.AudioContext || window.webkitAudioContext;
   if (!Audio || !window.ReadableStream) { fail(new Error(tp('This WebView does not support live audio'))); return; }
-  const mine = new Audio();
+  const mine = newListenOutput();
   const own = new AbortController();
   listenPlayer.ctl = own; listenPlayer.context = mine;
   try {
@@ -833,7 +833,8 @@ async function startListenPlayer(key, box, keep) {
         const raw = Uint8Array.from(atob(packet.data), c => c.charCodeAt(0)); const view = new DataView(raw.buffer);
         const bytes = packet.bits / 8, frames = raw.length / bytes / packet.channels;
         if (!Number.isInteger(frames) || ![16, 32].includes(packet.bits)) throw new Error(tp('Unsupported audio format'));
-        const buffer = mine.createBuffer(packet.channels, frames, packet.rate);
+        const out = listenPlayer.context;   // swapped by reopenListenOutput when the way to the earphones changes
+        const buffer = out.createBuffer(packet.channels, frames, packet.rate);
         for (let channel = 0; channel < packet.channels; channel++) {
           const samples = buffer.getChannelData(channel);
           for (let frame = 0; frame < frames; frame++) {
@@ -842,15 +843,37 @@ async function startListenPlayer(key, box, keep) {
               : packet.bits === 16 ? view.getInt16(offset, true) / 32768 : view.getInt32(offset, true) / 2147483648;
           }
         }
-        const source = mine.createBufferSource(); source.buffer = buffer; source.connect(mine.destination);
+        const source = out.createBufferSource(); source.buffer = buffer; source.connect(out.destination);
         let next = listenPlayer.next;
-        if (next < mine.currentTime || next > mine.currentTime + 0.5) next = mine.currentTime + 0.06;
+        if (next < out.currentTime || next > out.currentTime + 0.5) next = out.currentTime + 0.06;
         source.start(next); listenPlayer.next = next + buffer.duration;
       }
     }
   } catch (e) { if (!own.signal.aborted) fail(e); }
   finally { if (listenPlayer.ctl === own) stopListenPlayer(); }
 }
+
+// The app says the Bluetooth headset's call link came up or went down (the phone mic with the headset's microphone):
+// an audio output stays on the way it was opened on, so the stream goes on into a new one opened on the current way,
+// half a second later, once Android has moved its routes. While the link is up the output asks for "playback"
+// latency: a low-latency one gets the fast (MMAP) path, which cannot reach the call link and plays on the earpiece
+// (silent on a phone without one, as a Boox Poke5); the "playback" one goes through the mixer, which follows it.
+let callLink = false;
+const newListenOutput = () => new (window.AudioContext || window.webkitAudioContext)(callLink ? { latencyHint: 'playback' } : undefined);
+async function reopenListenOutput() {
+  const own = listenPlayer.ctl, old = listenPlayer.context;
+  if (!own || !old) return;
+  const fresh = newListenOutput();
+  try { await fresh.resume(); } catch (_) { fresh.close(); return; }
+  if (listenPlayer.ctl !== own || listenPlayer.context !== old) { fresh.close(); return; }   // stopped meanwhile
+  listenPlayer.context = fresh; listenPlayer.next = 0;
+  old.close();
+}
+let routeTimer = 0;
+addEventListener('pb-audio-route', (e) => {
+  callLink = e.detail?.callLink === true;
+  clearTimeout(routeTimer); routeTimer = setTimeout(reopenListenOutput, 500);
+});
 
 // The Listen toggle button itself, for the pc-listen widget and for a media widget that carries its own (#1661):
 // both drive the one shared player above. compact keeps only the headphone glyph (the words stay in the aria-label).
